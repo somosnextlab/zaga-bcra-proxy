@@ -39,7 +39,8 @@ Ver `.env.example`. Mínimas:
 | `BCRA_API_HISTORICAL_URL` | Base URL del endpoint histórico **sin** el CUIT final |
 | `BCRA_API_TIMEOUT_MS` | Timeout por intento |
 | `BCRA_MAX_CONCURRENT_REQUESTS` | Concurrencia máxima saliente hacia BCRA |
-| `BCRA_MAX_RETRIES` | Reintentos **adicionales** (intentos totales = `1 + BCRA_MAX_RETRIES`) |
+| `BCRA_MAX_RETRIES` | Reintentos **adicionales** para **historical** (intentos = `1 + BCRA_MAX_RETRIES`) |
+| `BCRA_MAX_RETRIES_LATEST` | Reintentos **adicionales** solo para **latest** (default mayor en código; ver `bcraEnv`) |
 | `LOG_LEVEL` | `error` \| `warn` \| `log` \| `debug` \| `verbose` |
 
 ## Cómo correrlo local

@@ -23,6 +23,11 @@ export const bcraEnv = {
     key: 'BCRA_MAX_RETRIES' as const,
     defaultValue: 2,
   },
+  /** Solo `latest`: más tolerante a intermitencia (historical sigue usando `maxRetries`). */
+  maxRetriesLatest: {
+    key: 'BCRA_MAX_RETRIES_LATEST' as const,
+    defaultValue: 4,
+  },
 } as const;
 
 /** Respuesta vacía equivalente a la normalización usada ante 404 en el cliente actual. */

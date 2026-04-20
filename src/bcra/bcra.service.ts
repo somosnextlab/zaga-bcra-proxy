@@ -8,13 +8,19 @@ import type {
   BcraProxyTechnicalErrorBody,
 } from './bcra.types';
 import { maskCuit } from '../common/utils/mask-cuit';
+import { formatFetchErrorDiagnostics, getFetchErrorDiagnostics } from './utils/fetch-error-log';
 import { readNonNegativeInt, readPositiveInt } from './utils/env-numbers';
 
-function delayWithBackoffMs(attemptIndex: number): Promise<void> {
-  const base = 250;
-  const cap = 5000;
-  const exp = Math.min(cap, base * 2 ** attemptIndex);
-  const jitter = Math.floor(Math.random() * 250);
+function delayWithBackoffMs(
+  attemptIndex: number,
+  endpointKind: 'latest' | 'historical',
+): Promise<void> {
+  const profile =
+    endpointKind === 'latest'
+      ? { base: 400, cap: 8_000, jitterMax: 400 }
+      : { base: 250, cap: 5_000, jitterMax: 250 };
+  const exp = Math.min(profile.cap, profile.base * 2 ** attemptIndex);
+  const jitter = Math.floor(Math.random() * profile.jitterMax);
   return new Promise((resolve) => setTimeout(resolve, exp + jitter));
 }
 
@@ -55,6 +61,19 @@ export class BcraService {
     return this.config.get<string>(entry.key, entry.defaultValue);
   }
 
+  private resolveMaxRetries(endpointKind: 'latest' | 'historical'): number {
+    if (endpointKind === 'latest') {
+      return readNonNegativeInt(
+        this.config.get<string | number>(bcraEnv.maxRetriesLatest.key),
+        bcraEnv.maxRetriesLatest.defaultValue,
+      );
+    }
+    return readNonNegativeInt(
+      this.config.get<string | number>(bcraEnv.maxRetries.key),
+      bcraEnv.maxRetries.defaultValue,
+    );
+  }
+
   private async fetchBcraPassThrough(params: {
     cuit: string;
     urlBase: string;
@@ -68,10 +87,8 @@ export class BcraService {
       this.config.get<string | number>(bcraEnv.apiTimeoutMs.key),
       bcraEnv.apiTimeoutMs.defaultValue,
     );
-    const maxRetries = readNonNegativeInt(
-      this.config.get<string | number>(bcraEnv.maxRetries.key),
-      bcraEnv.maxRetries.defaultValue,
-    );
+    const maxRetries = this.resolveMaxRetries(endpointKind);
+    const maxAttempts = maxRetries + 1;
 
     const started = Date.now();
     try {
@@ -82,26 +99,26 @@ export class BcraService {
           endpointKind,
           timeoutMs,
           maxRetries,
+          maxAttempts,
         }),
       );
       const durationMs = Date.now() - started;
       this.logger.log(
-        `bcra.${endpointKind} final=ok cuit=${masked} durationMs=${durationMs} endpoint=${endpointKind}`,
+        `bcra outcome=passThrough_ok cuit=${masked} endpoint=${endpointKind} wallDurationMs=${durationMs} maxAttemptsConfigured=${maxAttempts}`,
       );
       return payload;
     } catch (error) {
       const durationMs = Date.now() - started;
       if (error instanceof HttpException) {
         this.logger.warn(
-          `bcra.${endpointKind} final=http_error cuit=${masked} durationMs=${durationMs} endpoint=${endpointKind} status=${error.getStatus()}`,
+          `bcra outcome=client_http_error cuit=${masked} endpoint=${endpointKind} durationMs=${durationMs} status=${error.getStatus()} maxAttempts=${maxAttempts}`,
         );
         throw error;
       }
 
+      const diag = formatFetchErrorDiagnostics(getFetchErrorDiagnostics(error));
       this.logger.warn(
-        `bcra.${endpointKind} final=unavailable cuit=${masked} durationMs=${durationMs} endpoint=${endpointKind} error=${
-          error instanceof Error ? error.message : String(error)
-        }`,
+        `bcra outcome=final_unavailable cuit=${masked} endpoint=${endpointKind} durationMs=${durationMs} maxAttempts=${maxAttempts} will_retry_to_client=true diag=${diag}`,
       );
 
       const body: BcraProxyTechnicalErrorBody = {
@@ -121,13 +138,14 @@ export class BcraService {
     endpointKind: 'latest' | 'historical';
     timeoutMs: number;
     maxRetries: number;
+    maxAttempts: number;
   }): Promise<Record<string, unknown>> {
-    const { url, cuitMasked, endpointKind, timeoutMs, maxRetries } = input;
+    const { url, cuitMasked, endpointKind, timeoutMs, maxRetries, maxAttempts } = input;
 
     let lastError: unknown;
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-      const attemptLabel = attempt + 1;
+      const attemptNumber = attempt + 1;
       const t0 = Date.now();
 
       const controller = new AbortController();
@@ -145,7 +163,7 @@ export class BcraService {
 
         if (response.status === 404) {
           this.logger.log(
-            `bcra upstream=404 mapped=empty cuit=${cuitMasked} attempt=${attemptLabel} durationMs=${durationMs} endpoint=${endpointKind}`,
+            `bcra outcome=upstream_404_empty cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} upstreamStatus=404`,
           );
           return { ...BCRA_EMPTY_LATEST_BODY };
         }
@@ -155,20 +173,22 @@ export class BcraService {
 
         if (shouldRetryStatus && attempt < maxRetries) {
           this.logger.warn(
-            `bcra upstream=${response.status} action=retry cuit=${cuitMasked} attempt=${attemptLabel} durationMs=${durationMs} endpoint=${endpointKind}`,
+            `bcra outcome=upstream_5xx_retry will_retry=true cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} upstreamStatus=${response.status}`,
           );
-          await delayWithBackoffMs(attempt);
+          await delayWithBackoffMs(attempt, endpointKind);
           continue;
         }
 
         if (!response.ok) {
           const snippet = await response.text().then((t) => t.slice(0, 500));
           this.logger.warn(
-            `bcra upstream=${response.status} action=fail cuit=${cuitMasked} attempt=${attemptLabel} durationMs=${durationMs} endpoint=${endpointKind} bodySnippet=${snippet}`,
+            `bcra outcome=upstream_non_ok cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} upstreamStatus=${response.status} bodySnippetLen=${snippet.length}`,
           );
 
           if (shouldRetryStatus) {
-            // Agotados los reintentos: misma semántica global que el backend actual (BCRA_UNAVAILABLE).
+            this.logger.warn(
+              `bcra outcome=upstream_5xx_final will_retry=false cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} upstreamStatus=${response.status}`,
+            );
             throw new Error('BCRA_UNAVAILABLE');
           }
 
@@ -194,7 +214,7 @@ export class BcraService {
         }
 
         this.logger.log(
-          `bcra upstream=200 cuit=${cuitMasked} attempt=${attemptLabel} durationMs=${durationMs} endpoint=${endpointKind}`,
+          `bcra outcome=upstream_200_ok cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} upstreamStatus=200`,
         );
         return jsonUnknown as Record<string, unknown>;
       } catch (error) {
@@ -206,17 +226,20 @@ export class BcraService {
         }
 
         const retryable = isRetryableFetchError(error);
+        const diag = formatFetchErrorDiagnostics(getFetchErrorDiagnostics(error));
+
         if (retryable && attempt < maxRetries) {
           this.logger.warn(
-            `bcra fetch action=retry cuit=${cuitMasked} attempt=${attemptLabel} durationMs=${durationMs} endpoint=${endpointKind} error=${
-              error instanceof Error ? error.message : String(error)
-            }`,
+            `bcra outcome=network_error_retry will_retry=true cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} retryable=true diag=${diag}`,
           );
           lastError = error;
-          await delayWithBackoffMs(attempt);
+          await delayWithBackoffMs(attempt, endpointKind);
           continue;
         }
 
+        this.logger.warn(
+          `bcra outcome=network_error_final will_retry=false cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} retryable=${retryable} diag=${diag}`,
+        );
         lastError = error;
         break;
       }
