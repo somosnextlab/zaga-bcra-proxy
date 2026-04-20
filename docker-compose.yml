@@ -1,0 +1,9 @@
+services:
+  zaga-bcra-proxy:
+    build: .
+    ports:
+      - "${PORT:-3000}:3000"
+    env_file:
+      - .env
+    environment:
+      PORT: ${PORT:-3000}
