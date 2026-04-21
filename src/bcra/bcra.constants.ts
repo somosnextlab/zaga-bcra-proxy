@@ -19,15 +19,26 @@ export const bcraEnv = {
     key: 'BCRA_MAX_CONCURRENT_REQUESTS' as const,
     defaultValue: 5,
   },
+  /** Reintentos *adicionales* tras el primer intento (política prudente ante control por IP del BCRA). */
   maxRetries: {
     key: 'BCRA_MAX_RETRIES' as const,
-    defaultValue: 2,
+    defaultValue: 1,
   },
-  /** Solo `latest`: más tolerante a intermitencia (historical sigue usando `maxRetries`). */
+  /** `latest`: mismo techo que `historical`; el default puede ser algo mayor si hace falta tolerar micro-cortes. */
   maxRetriesLatest: {
     key: 'BCRA_MAX_RETRIES_LATEST' as const,
-    defaultValue: 4,
+    defaultValue: 2,
   },
+} as const;
+
+/**
+ * Enfriamiento en memoria tras varios fallos técnicos finales en `latest` (503 agotando reintentos).
+ * No usa env: valores fijos KISS; los reintentos sí se gobiernan con `BCRA_MAX_RETRIES_LATEST` / `BCRA_MAX_RETRIES`.
+ */
+export const bcraLatestPrudentCooldown = {
+  failWindowMs: 22_000,
+  failThreshold: 3,
+  cooldownMs: 4_000,
 } as const;
 
 /** Respuesta vacía equivalente a la normalización usada ante 404 en el cliente actual. */

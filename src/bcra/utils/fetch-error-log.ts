@@ -71,3 +71,39 @@ export function formatFetchErrorDiagnostics(diag: FetchErrorDiagnostics): string
   const entries = Object.entries(diag).filter(([, v]) => v !== undefined && v !== '');
   return JSON.stringify(Object.fromEntries(entries));
 }
+
+function compactOneLine(value: string, maxLen: number): string {
+  return value.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+/**
+ * Campos explícitos pedidos para logs técnicos (nombre/mensaje del error y causa).
+ * No incluye URLs ni datos sensibles.
+ */
+export function formatErrorTechnicalFieldsForLog(error: unknown): string {
+  if (!(error instanceof Error)) {
+    return `nonError=${compactOneLine(String(error), 240)}`;
+  }
+  const parts: string[] = [
+    `errName=${compactOneLine(error.name, 120)}`,
+    `errMsg=${compactOneLine(error.message, 280)}`,
+  ];
+  const cause = (error as Error & { cause?: unknown }).cause;
+  if (cause !== undefined && cause !== null) {
+    if (typeof cause === 'object' && 'code' in cause) {
+      const code = (cause as { code?: unknown }).code;
+      if (code !== undefined) {
+        parts.push(`causeCode=${compactOneLine(String(code), 80)}`);
+      }
+    }
+    if (cause instanceof Error) {
+      parts.push(`causeMsg=${compactOneLine(cause.message, 280)}`);
+    } else if (typeof cause === 'object' && 'message' in cause) {
+      const m = (cause as { message?: unknown }).message;
+      if (typeof m === 'string') {
+        parts.push(`causeMsg=${compactOneLine(m, 280)}`);
+      }
+    }
+  }
+  return parts.join(' ');
+}

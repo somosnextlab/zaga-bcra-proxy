@@ -1,6 +1,6 @@
 import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { BCRA_EMPTY_LATEST_BODY, bcraEnv } from './bcra.constants';
+import { BCRA_EMPTY_LATEST_BODY, bcraEnv, bcraLatestPrudentCooldown } from './bcra.constants';
 import { BcraRequestQueue } from './bcra-request-queue';
 import type {
   BcraHistoricalResponse,
@@ -8,20 +8,65 @@ import type {
   BcraProxyTechnicalErrorBody,
 } from './bcra.types';
 import { maskCuit } from '../common/utils/mask-cuit';
-import { formatFetchErrorDiagnostics, getFetchErrorDiagnostics } from './utils/fetch-error-log';
+import {
+  formatErrorTechnicalFieldsForLog,
+  formatFetchErrorDiagnostics,
+  getFetchErrorDiagnostics,
+} from './utils/fetch-error-log';
 import { readNonNegativeInt, readPositiveInt } from './utils/env-numbers';
 
+const recentLatestTechnicalFailureAtMs: number[] = [];
+
+function pruneLatestTechnicalFailures(nowMs: number): void {
+  while (
+    recentLatestTechnicalFailureAtMs.length > 0 &&
+    nowMs - recentLatestTechnicalFailureAtMs[0] > bcraLatestPrudentCooldown.failWindowMs
+  ) {
+    recentLatestTechnicalFailureAtMs.shift();
+  }
+}
+
+async function sleepLatestCooldownIfNeeded(cuitMasked: string, logger: Logger): Promise<void> {
+  const now = Date.now();
+  pruneLatestTechnicalFailures(now);
+  if (recentLatestTechnicalFailureAtMs.length < bcraLatestPrudentCooldown.failThreshold) {
+    return;
+  }
+  logger.warn(
+    `bcra outcome=latest_prudent_cooldown cuit=${cuitMasked} sleepMs=${bcraLatestPrudentCooldown.cooldownMs} failsInWindow=${recentLatestTechnicalFailureAtMs.length} windowMs=${bcraLatestPrudentCooldown.failWindowMs}`,
+  );
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, bcraLatestPrudentCooldown.cooldownMs);
+  });
+}
+
+function recordLatestTechnicalFailure(): void {
+  const now = Date.now();
+  recentLatestTechnicalFailureAtMs.push(now);
+  pruneLatestTechnicalFailures(now);
+}
+
+function clearLatestTechnicalFailureWindow(): void {
+  recentLatestTechnicalFailureAtMs.length = 0;
+}
+
+/**
+ * Backoff exponencial acotado + piso mínimo + mezcla de jitter para evitar ráfagas
+ * sincronizadas y reintentos “pegados” contra el mismo upstream.
+ */
 function delayWithBackoffMs(
   attemptIndex: number,
   endpointKind: 'latest' | 'historical',
 ): Promise<void> {
   const profile =
     endpointKind === 'latest'
-      ? { base: 400, cap: 8_000, jitterMax: 400 }
-      : { base: 250, cap: 5_000, jitterMax: 250 };
-  const exp = Math.min(profile.cap, profile.base * 2 ** attemptIndex);
-  const jitter = Math.floor(Math.random() * profile.jitterMax);
-  return new Promise((resolve) => setTimeout(resolve, exp + jitter));
+      ? { baseMs: 950, capMs: 12_000, floorMs: 520, jitterSpreadMs: 950 }
+      : { baseMs: 800, capMs: 9_000, floorMs: 480, jitterSpreadMs: 800 };
+  const expCapped = Math.min(profile.capMs, profile.baseMs * 2 ** attemptIndex);
+  const expWithSpread = Math.floor(expCapped * (0.52 + Math.random() * 0.48));
+  const waitMs =
+    Math.max(profile.floorMs, expWithSpread) + Math.floor(Math.random() * profile.jitterSpreadMs);
+  return new Promise((resolve) => setTimeout(resolve, waitMs));
 }
 
 function isRetryableFetchError(error: unknown): boolean {
@@ -92,6 +137,9 @@ export class BcraService {
 
     const started = Date.now();
     try {
+      if (endpointKind === 'latest') {
+        await sleepLatestCooldownIfNeeded(masked, this.logger);
+      }
       const payload = await this.queue.run(() =>
         this.fetchWithRetry({
           url: targetUrl,
@@ -103,6 +151,9 @@ export class BcraService {
         }),
       );
       const durationMs = Date.now() - started;
+      if (endpointKind === 'latest') {
+        clearLatestTechnicalFailureWindow();
+      }
       this.logger.log(
         `bcra outcome=passThrough_ok cuit=${masked} endpoint=${endpointKind} wallDurationMs=${durationMs} maxAttemptsConfigured=${maxAttempts}`,
       );
@@ -116,9 +167,14 @@ export class BcraService {
         throw error;
       }
 
+      if (endpointKind === 'latest') {
+        recordLatestTechnicalFailure();
+      }
+
       const diag = formatFetchErrorDiagnostics(getFetchErrorDiagnostics(error));
+      const errFields = formatErrorTechnicalFieldsForLog(error);
       this.logger.warn(
-        `bcra outcome=final_unavailable cuit=${masked} endpoint=${endpointKind} durationMs=${durationMs} maxAttempts=${maxAttempts} will_retry_to_client=true diag=${diag}`,
+        `bcra outcome=final_unavailable cuit=${masked} endpoint=${endpointKind} durationMs=${durationMs} maxAttempts=${maxAttempts} will_retry_to_client=true ${errFields} diag=${diag}`,
       );
 
       const body: BcraProxyTechnicalErrorBody = {
@@ -166,6 +222,21 @@ export class BcraService {
             `bcra outcome=upstream_404_empty cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} upstreamStatus=404`,
           );
           return { ...BCRA_EMPTY_LATEST_BODY };
+        }
+
+        if (response.status === 400) {
+          const snippet = await response.text().then((t) => t.slice(0, 500));
+          this.logger.warn(
+            `bcra outcome=upstream_400_no_retry cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} upstreamStatus=400 bodySnippetLen=${snippet.length}`,
+          );
+          const body: BcraProxyTechnicalErrorBody = {
+            ok: false,
+            error_type: 'TECHNICAL',
+            retryable: false,
+            error_code: 'BCRA_HTTP_400',
+            message: 'Respuesta no exitosa desde BCRA',
+          };
+          throw new HttpException(body, HttpStatus.BAD_GATEWAY);
         }
 
         const shouldRetryStatus =
@@ -227,10 +298,11 @@ export class BcraService {
 
         const retryable = isRetryableFetchError(error);
         const diag = formatFetchErrorDiagnostics(getFetchErrorDiagnostics(error));
+        const errFields = formatErrorTechnicalFieldsForLog(error);
 
         if (retryable && attempt < maxRetries) {
           this.logger.warn(
-            `bcra outcome=network_error_retry will_retry=true cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} retryable=true diag=${diag}`,
+            `bcra outcome=network_error_retry will_retry=true cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} retryable=true ${errFields} diag=${diag}`,
           );
           lastError = error;
           await delayWithBackoffMs(attempt, endpointKind);
@@ -238,7 +310,7 @@ export class BcraService {
         }
 
         this.logger.warn(
-          `bcra outcome=network_error_final will_retry=false cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} retryable=${retryable} diag=${diag}`,
+          `bcra outcome=network_error_final will_retry=false cuit=${cuitMasked} endpoint=${endpointKind} attempt=${attemptNumber}/${maxAttempts} durationMs=${durationMs} retryable=${retryable} ${errFields} diag=${diag}`,
         );
         lastError = error;
         break;
